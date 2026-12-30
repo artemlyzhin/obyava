@@ -2,13 +2,15 @@
 """Проверяет рекламные тексты на лимиты и простые запреты площадки.
 
     python3 limity.py teksty.json                  Яндекс Директ
-    python3 limity.py teksty.json --vk             ВКонтакте, подписчики
+    python3 limity.py teksty.json --vk             ВКонтакте, подписчики или сайт
     python3 limity.py teksty.json --csv out.csv    ещё и таблица для переноса
     python3 limity.py --test                       проверка самого скрипта
 
 Директ: {"заголовки_на_картинку": [], "заголовки": [], "тексты": [],
          "быстрые_ссылки": [], "уточнения": []}
 ВК:     {"комплекты": [{"группа": "", "заголовок": "", "на_картинке": "", "текст": ""}]}
+ВК, сайт: {"цель": "сайт", "комплекты": [{"группа": "", "заголовок": "", "на_картинке": "",
+         "короткое": "", "длинное": "", "у_кнопки": ""}]}
 
 Код возврата: 0 — можно отдавать, 1 — есть что исправить, 2 — файл не прочитан.
 Смысл текста скрипт не оценивает. Нужен только Python 3.
@@ -28,6 +30,10 @@ DIRECT = {  # раздел: (лимит знаков, лимит слова)
 NARROW, NARROW_MAX = set('.,!:;"'), 15   # узкие знаки в тексте Директа идут сверх лимита
 CALLOUTS_TOTAL = 132
 VK_TITLE, VK_TITLE_SOFT, VK_TEXT, VK_EMOJI = 40, 25, 220, 5
+VK_FIELDS = {  # цель: {поле: лимит}
+    "подписчики": {"заголовок": VK_TITLE, "на_картинке": None, "текст": VK_TEXT},
+    "сайт": {"заголовок": VK_TITLE, "на_картинке": None, "короткое": 90, "длинное": 300, "у_кнопки": 30},
+}
 EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF]")
 SUPERLATIVE = re.compile(r"\b(сам(?:ый|ая|ое|ые|ого|ой|ых)|лучш(?:ий|ая|ее|ие|его|ей|их))\b|№\s*1\b", re.I)
 FIRST_PERSON = re.compile(r"\b(я|мой|моя|моё|мое|мои|мне|меня)\b", re.I)
@@ -90,17 +96,26 @@ def check_vk(data):
     sets = data.get("комплекты")
     if not isinstance(sets, list) or not sets:
         return rows, [("bad", "нужен раздел «комплекты»: режим --vk ждёт другой формат, чем Директ")]
+    goal = data.get("цель", "подписчики")
+    if goal not in VK_FIELDS:
+        return rows, [("bad", "цель «%s» неизвестна: «подписчики» или «сайт»" % goal)]
+    fields = VK_FIELDS[goal]
     for i, item in enumerate(sets, 1):
-        for key in ("заголовок", "на_картинке", "текст"):
+        for key in item:
+            if key not in fields and key != "группа":
+                notes.append(("bad", "комплект %d: поле «%s» не подходит для цели «%s»" % (i, key, goal)))
+        for key in fields:
             text = item.get(key, "")
             bad, hint = common(text)
-            n, limit = len(text), {"заголовок": VK_TITLE, "текст": VK_TEXT}.get(key)
+            n, limit = len(text), fields[key]
             if limit and n > limit:
                 bad.append("длиннее на %d" % (n - limit))
-            if key == "заголовок" and VK_TITLE_SOFT < n <= VK_TITLE:
+            if "×" in text:
+                bad.append("знак × ВК не принимает, поставьте букву x")
+            if key == "заголовок" and goal == "подписчики" and VK_TITLE_SOFT < n <= VK_TITLE:
                 hint.append("после %d знаков может обрезаться" % VK_TITLE_SOFT)
             emoji = len(EMOJI.findall(text))
-            if emoji > (VK_EMOJI if key == "текст" else 0):
+            if emoji > (VK_EMOJI if key in ("текст", "длинное") else 0):
                 bad.append("эмодзи: %d" % emoji)
             if FIRST_PERSON.search(text):
                 hint.append("«я/мой» — личную историю модерация не пропускает")
@@ -110,6 +125,9 @@ def check_vk(data):
         a, b = item.get("заголовок", ""), item.get("на_картинке", "")
         if a and a.strip().lower() == b.strip().lower():
             notes.append(("bad", "комплект %d: заголовок и надпись на картинке одинаковые" % i))
+        short, full = item.get("короткое", "").strip().lower(), item.get("длинное", "").strip().lower()
+        if short and full.startswith(short.rstrip(".!?")):
+            notes.append(("bad", "комплект %d: длинное описание начинается с короткого, нужны две разные фразы" % i))
     return rows, notes
 
 
@@ -138,6 +156,8 @@ def selftest():
 
     line = lambda n: ("аб " * n)[:n - 1] + "а"
     vk = lambda **k: {"комплекты": [dict({"заголовок": "О кофе", "на_картинке": "Любите кофе?", "текст": "Вступайте."}, **k)]}
+    site = lambda **k: {"цель": "сайт", "комплекты": [dict({"заголовок": "О кофе", "на_картинке": "Зёрна", "короткое": "Свежие зёрна.",
+                                                            "длинное": "Выбирайте обжарку на сайте.", "у_кнопки": "Выбрать зёрна"}, **k)]}
     cases = [
         ("заголовок 56", ok({"заголовки": [line(56)]}), True),
         ("заголовок 57", ok({"заголовки": [line(57)]}), False),
@@ -161,6 +181,16 @@ def selftest():
         ("ВК текст 221", ok(vk(текст=line(221)), True), False),
         ("ВК эмодзи в заголовке", ok(vk(заголовок="О кофе ☕"), True), False),
         ("ВК без текста", ok(vk(текст=""), True), False),
+        ("сайт обычный", ok(site(), True), True),
+        ("сайт короткое 90", ok(site(короткое=line(90)), True), True),
+        ("сайт короткое 91", ok(site(короткое=line(91)), True), False),
+        ("сайт длинное 301", ok(site(длинное=line(301)), True), False),
+        ("сайт у кнопки 31", ok(site(у_кнопки=line(31)), True), False),
+        ("сайт без длинного", ok(site(длинное=""), True), False),
+        ("сайт: длинное повторяет короткое", ok(site(длинное="Свежие зёрна. И чашки."), True), False),
+        ("сайт с полем подписчиков", ok(site(текст="Вступайте."), True), False),
+        ("сайт: знак ×", ok(site(заголовок="Кофе × чай"), True), False),
+        ("неизвестная цель", ok(dict(site(), цель="заявки"), True), False),
         ("файл Директа с --vk", ok({"заголовки": ["Окна"]}, True), False),
     ]
     failed = [name for name, got, want in cases if got != want]
