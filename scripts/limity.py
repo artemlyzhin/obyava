@@ -3,6 +3,7 @@
 
     python3 limity.py teksty.json                  Яндекс Директ
     python3 limity.py teksty.json --vk             ВКонтакте, подписчики или сайт
+    python3 limity.py teksty.json --max            показы внутри MAX, из Директа или ВК
     python3 limity.py teksty.json --csv out.csv    ещё и таблица для переноса
     python3 limity.py --test                       проверка самого скрипта
 
@@ -27,6 +28,8 @@ DIRECT = {  # раздел: (лимит знаков, лимит слова)
     "быстрые_ссылки": (30, None),
     "уточнения": (25, None),
 }
+MAX_TITLE, MAX_TEXT = 71, 107
+DIRECT_MAX = {"заголовки_на_картинку": (None, None), "заголовки": (MAX_TITLE, None), "тексты": (MAX_TEXT, None)}
 NARROW, NARROW_MAX = set('.,!:;"'), 15   # узкие знаки в тексте Директа идут сверх лимита
 CALLOUTS_TOTAL = 132
 VK_TITLE, VK_TITLE_SOFT, VK_TEXT, VK_EMOJI = 40, 25, 220, 5
@@ -56,16 +59,16 @@ def common(text):
     return bad, hint
 
 
-def check_direct(data):
+def check_direct(data, limits=DIRECT):
     rows, notes, seen = [], [], {}
     for key in data:
-        if key not in DIRECT:
+        if key not in limits:
             notes.append(("bad", "неизвестный раздел «%s»" % key))
-    for key, (limit, word) in DIRECT.items():
+    for key, (limit, word) in limits.items():
         for i, text in enumerate(data.get(key, []), 1):
             bad, hint = common(text)
             n = len(text)
-            if key == "тексты":
+            if key == "тексты" and limits is DIRECT:
                 narrow = sum(c in NARROW for c in text)
                 n -= min(narrow, NARROW_MAX)
             if limit and n > limit:
@@ -91,7 +94,7 @@ def check_direct(data):
     return rows, notes
 
 
-def check_vk(data):
+def check_vk(data, in_max=False):
     rows, notes = [], []
     sets = data.get("комплекты")
     if not isinstance(sets, list) or not sets:
@@ -100,6 +103,8 @@ def check_vk(data):
     if goal not in VK_FIELDS:
         return rows, [("bad", "цель «%s» неизвестна: «подписчики» или «сайт»" % goal)]
     fields = VK_FIELDS[goal]
+    if in_max:
+        goal, fields = "MAX", {"заголовок": MAX_TITLE, "на_картинке": None, "текст": MAX_TEXT}
     for i, item in enumerate(sets, 1):
         for key in item:
             if key not in fields and key != "группа":
@@ -131,6 +136,11 @@ def check_vk(data):
     return rows, notes
 
 
+def check_max(data):
+    """Из ВК идут цельные комплекты, из Директа — разделы, которые перемешиваются."""
+    return check_vk(data, True) if "комплекты" in data else check_direct(data, DIRECT_MAX)
+
+
 def report(rows, notes):
     block = None
     for key, _, text, n, limit, bad, hint in rows:
@@ -150,8 +160,8 @@ def report(rows, notes):
 
 
 def selftest():
-    def ok(data, vk=False):
-        rows, notes = (check_vk if vk else check_direct)(data)
+    def ok(data, vk=False, mx=False):
+        rows, notes = (check_max if mx else check_vk if vk else check_direct)(data)
         return not notes and not any(r[5] for r in rows)
 
     line = lambda n: ("аб " * n)[:n - 1] + "а"
@@ -191,6 +201,14 @@ def selftest():
         ("сайт с полем подписчиков", ok(site(текст="Вступайте."), True), False),
         ("сайт: знак ×", ok(site(заголовок="Кофе × чай"), True), False),
         ("неизвестная цель", ok(dict(site(), цель="заявки"), True), False),
+        ("MAX Директ 71 и 107", ok({"заголовки": [line(71)], "тексты": [line(107)]}, mx=True), True),
+        ("MAX Директ заголовок 72", ok({"заголовки": [line(72)]}, mx=True), False),
+        ("MAX Директ текст 107 и точка", ok({"тексты": [line(107) + "."]}, mx=True), False),
+        ("MAX Директ: быстрых ссылок нет", ok({"заголовки": ["Окна"], "быстрые_ссылки": ["Цены"]}, mx=True), False),
+        ("MAX ВК 71 и 107", ok(vk(заголовок=line(71), текст=line(107)), mx=True), True),
+        ("MAX ВК заголовок 72", ok(vk(заголовок=line(72)), mx=True), False),
+        ("MAX ВК текст 108", ok(vk(текст=line(108)), mx=True), False),
+        ("заголовок 71 без --max", ok({"заголовки": [line(71)]}), False),
         ("файл Директа с --vk", ok({"заголовки": ["Окна"]}, True), False),
     ]
     failed = [name for name, got, want in cases if got != want]
@@ -202,7 +220,12 @@ def main(args):
     if "--test" in args:
         return 0 if selftest() else 1
     vk = "--vk" in args or "--вк" in args
-    args = [a for a in args if a not in ("--vk", "--вк")]
+    mx = "--max" in args or "--макс" in args
+    if vk and mx:
+        print("Выберите одно: --vk или --max.")
+        return 2
+    check = check_max if mx else check_vk if vk else check_direct
+    args = [a for a in args if a not in ("--vk", "--вк", "--max", "--макс")]
     out = None
     if "--csv" in args:
         i = args.index("--csv")
@@ -219,7 +242,7 @@ def main(args):
             data = json.load(f)
         if not isinstance(data, dict):
             raise ValueError("нужен объект с разделами")
-        rows, notes = (check_vk if vk else check_direct)(data)
+        rows, notes = check(data)
     except (OSError, ValueError, AttributeError, TypeError) as e:
         print("Не удалось прочитать файл: %s" % e)
         return 2
